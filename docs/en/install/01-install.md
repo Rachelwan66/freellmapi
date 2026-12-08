@@ -167,6 +167,41 @@ npm run build
 node server/dist/index.js     # server + dashboard both served on :3001
 ```
 
+### Preserve local non-chat model order
+
+Set `catalog_preserve_nonchat_order` to `1` in the local SQLite `settings`
+table to preserve the current image, audio, transcription, video, search,
+decision, specialist-text and embedding provider order during catalog sync and
+cached catalog replay at startup. Existing priorities stay unchanged; newly
+catalogued rows append within their modality (or embedding family). Metadata,
+quota changes, catalog disables and model removal still sync normally. The
+setting defaults to off; set it to `0` to resume catalog-managed priorities.
+This setting does not change chat profile routing strategies.
+
+### Updating a fork while retaining local changes
+
+Commit local changes to your fork before updating. With `origin` pointing to
+your fork and `upstream` pointing to the original project, merge upstream into
+your working branch so your own commits remain in its history:
+
+```bash
+git switch main
+git fetch upstream
+git merge upstream/main
+npm ci
+npm run build
+npm run test -w server -- src/__tests__/services/catalog-local-order.test.ts src/__tests__/services/catalog-sync.test.ts
+git push origin main
+```
+
+If Git reports conflicts, retain the local-order behavior while incorporating
+the upstream changes, then run the tests before completing the merge. Keep the
+SQLite database and `.env` when updating: the order and the enabled
+`catalog_preserve_nonchat_order` setting live in the database, while Git retains
+the code that respects them. A new clone needs the setting enabled separately.
+Do not replace your branch with `upstream/main` using a hard reset or a fork-sync
+operation that discards your commits.
+
 ## Declarative startup config
 
 For repeatable Docker/server installs, FreeLLMAPI can apply a JSON config on

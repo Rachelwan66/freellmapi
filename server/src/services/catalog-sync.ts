@@ -73,6 +73,8 @@ const SETTING_APPLIED_TIER = 'catalog_applied_tier';
 const SETTING_APPLIED_JSON = 'catalog_applied_json';
 const SETTING_LAST_SYNC_MS = 'catalog_last_sync_ms';
 const SETTING_LAST_ERROR = 'catalog_last_error';
+// Opt-in: keep operator order across fetched catalogs and cached boot replays.
+export const SETTING_PRESERVE_NONCHAT_ORDER = 'catalog_preserve_nonchat_order';
 
 export function catalogBaseUrl(): string {
   return (process.env.CATALOG_BASE_URL ?? DEFAULT_BASE_URL).replace(/\/$/, '');
@@ -557,6 +559,10 @@ function applyCatalogInner(db: Db, catalog: Catalog): NonNullable<SyncResult['co
   // transaction returns, so they cannot change underneath the loop.
   const newEvidence = catalogBringsNewEvidence(catalog);
 
+  const preserveOrder = (db.prepare('SELECT value FROM settings WHERE key = ?')
+    .get(SETTING_PRESERVE_NONCHAT_ORDER) as { value: string } | undefined)?.value === '1';
+  const syncedPriority = preserveOrder ? 'priority' : '@priority';
+
   const selectModel = db.prepare('SELECT id, enabled, source FROM models WHERE platform = ? AND model_id = ?');
   const updateModel = db.prepare(`
     UPDATE models SET
@@ -581,25 +587,29 @@ function applyCatalogInner(db: Db, catalog: Catalog): NonNullable<SyncResult['co
   const selectMedia = db.prepare('SELECT id, enabled, source FROM media_models WHERE platform = ? AND model_id = ?');
   const updateMedia = db.prepare(`
     UPDATE media_models SET
-      display_name = @displayName, modality = @modality, priority = @priority,
+      display_name = @displayName, modality = @modality, priority = ${syncedPriority},
       quota_label = @quotaLabel, enabled = @enabled, meta_json = @metaJson
     WHERE id = @id
   `);
   const insertMedia = db.prepare(`
     INSERT INTO media_models (platform, model_id, display_name, modality, priority, enabled, quota_label, meta_json, source)
-    VALUES (@platform, @modelId, @displayName, @modality, @priority, @enabled, @quotaLabel, @metaJson, 'catalog')
+    VALUES (@platform, @modelId, @displayName, @modality,
+      ${preserveOrder ? '(SELECT COALESCE(MAX(priority) + 1, @priority) FROM media_models WHERE modality = @modality)' : '@priority'},
+      @enabled, @quotaLabel, @metaJson, 'catalog')
   `);
   // Transcription rows share media_models but carry adapter metadata in
   // meta_json (subtitle capability, upload ceiling, request flavor).
   const updateTranscription = db.prepare(`
     UPDATE media_models SET
-      display_name = @displayName, modality = 'transcription', priority = @priority,
+      display_name = @displayName, modality = 'transcription', priority = ${syncedPriority},
       quota_label = @quotaLabel, enabled = @enabled, meta_json = @metaJson
     WHERE id = @id
   `);
   const insertTranscription = db.prepare(`
     INSERT INTO media_models (platform, model_id, display_name, modality, priority, enabled, quota_label, meta_json, source)
-    VALUES (@platform, @modelId, @displayName, 'transcription', @priority, @enabled, @quotaLabel, @metaJson, 'catalog')
+    VALUES (@platform, @modelId, @displayName, 'transcription',
+      ${preserveOrder ? "(SELECT COALESCE(MAX(priority) + 1, @priority) FROM media_models WHERE modality = 'transcription')" : '@priority'},
+      @enabled, @quotaLabel, @metaJson, 'catalog')
   `);
   const selectEmbedding = db.prepare(
     'SELECT id, enabled, source FROM embedding_models WHERE platform = ? AND model_id = ?',
@@ -607,7 +617,7 @@ function applyCatalogInner(db: Db, catalog: Catalog): NonNullable<SyncResult['co
   const updateEmbedding = db.prepare(`
     UPDATE embedding_models SET
       family = @family, display_name = @displayName, dimensions = @dimensions,
-      max_input_tokens = @maxInputTokens, priority = @priority,
+      max_input_tokens = @maxInputTokens, priority = ${syncedPriority},
       quota_label = @quotaLabel, enabled = @enabled,
       rpm_limit = @rpm, rpd_limit = @rpd, tpm_limit = @tpm, tpd_limit = @tpd
     WHERE id = @id
@@ -618,7 +628,8 @@ function applyCatalogInner(db: Db, catalog: Catalog): NonNullable<SyncResult['co
        priority, enabled, quota_label, rpm_limit, rpd_limit, tpm_limit, tpd_limit, source)
     VALUES
       (@family, @platform, @modelId, @displayName, @dimensions, @maxInputTokens,
-       @priority, @enabled, @quotaLabel, @rpm, @rpd, @tpm, @tpd, 'catalog')
+       ${preserveOrder ? '(SELECT COALESCE(MAX(priority) + 1, @priority) FROM embedding_models WHERE family = @family)' : '@priority'},
+       @enabled, @quotaLabel, @rpm, @rpd, @tpm, @tpd, 'catalog')
   `);
 
   const apply = db.transaction(() => {
