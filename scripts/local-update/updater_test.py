@@ -141,7 +141,7 @@ class UpdateSafety(unittest.TestCase):
 
     def test_launchagent_is_unloaded_before_stopping_service(self):
         self.updater.agent_target = 'gui/501/com.example'
-        self.updater.agent_loaded = Mock(return_value=True)
+        self.updater.agent_loaded = Mock(side_effect=[True, False])
         self.updater.command = Mock()
         self.updater.listener = Mock(return_value=None)
         self.updater.stop()
@@ -157,6 +157,25 @@ class UpdateSafety(unittest.TestCase):
             popen.assert_not_called()
         self.updater.command.assert_called_once_with(
             ['launchctl', 'bootstrap', f'gui/{module.os.getuid()}', self.updater.agent_plist])
+        self.assertEqual(self.updater.new_pid, 123)
+
+    def test_launchagent_bootstrap_retries_only_during_transition(self):
+        self.updater.agent_plist = self.base / 'agent.plist'
+        self.updater.agent_loaded = Mock(return_value=False)
+        self.updater.command = Mock(side_effect=[RuntimeError('launchd draining'), ''])
+        self.updater.listener = Mock(return_value=123)
+        with patch.object(module.time, 'sleep'):
+            self.updater.start()
+        self.assertEqual(self.updater.command.call_count, 2)
+        self.assertEqual(self.updater.new_pid, 123)
+
+    def test_launchagent_already_loaded_does_not_bootstrap_twice(self):
+        self.updater.agent_plist = self.base / 'agent.plist'
+        self.updater.agent_loaded = Mock(return_value=True)
+        self.updater.command = Mock()
+        self.updater.listener = Mock(return_value=123)
+        self.updater.start()
+        self.updater.command.assert_not_called()
         self.assertEqual(self.updater.new_pid, 123)
 
     def test_launchagent_stop_failure_prevents_killing_any_process(self):

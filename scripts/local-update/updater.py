@@ -258,6 +258,12 @@ class Updater:
     def stop(self):
         if self.agent_loaded():
             self.command(['launchctl', 'bootout', self.agent_target])
+            for _ in range(50):
+                if not self.agent_loaded():
+                    break
+                time.sleep(.2)
+            else:
+                raise RuntimeError('背景服務仍在卸載中，停止切換')
         pid = self.listener()
         if not pid:
             return
@@ -272,7 +278,20 @@ class Updater:
 
     def start(self):
         if self.agent_plist:
-            self.command(['launchctl', 'bootstrap', f'gui/{os.getuid()}', self.agent_plist])
+            # launchd may briefly reject bootstrap while a prior bootout drains,
+            # or the matching job may already have completed loading.
+            for attempt in range(3):
+                if self.agent_loaded():
+                    break
+                try:
+                    self.command(['launchctl', 'bootstrap', f'gui/{os.getuid()}', self.agent_plist])
+                    break
+                except RuntimeError:
+                    if self.agent_loaded():
+                        break
+                    if attempt == 2:
+                        raise
+                    time.sleep(1)
             for _ in range(150):
                 pid = self.listener()
                 if pid:
