@@ -168,6 +168,23 @@ class UpdateSafety(unittest.TestCase):
             self.updater.stop()
         self.updater.listener.assert_not_called()
 
+    def test_fetching_older_fork_does_not_discard_local_commits(self):
+        old = self.init_git()
+        new = self.git('rev-parse', 'HEAD')
+        fork = self.base / 'fork.git'
+        subprocess.check_call(['git', 'init', '--bare', '-b', 'main', str(fork)],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.git('push', str(fork), f'{old}:refs/heads/main')
+        candidate = self.base / 'candidate'
+        subprocess.check_call(['git', 'clone', '--no-hardlinks', str(self.repo), str(candidate)],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.updater.candidate = candidate
+        self.updater.git('remote', 'set-url', 'origin', str(fork), cwd=candidate)
+        self.updater.merge_candidate_remote('origin')
+        self.assertEqual(self.updater.git('rev-parse', 'origin/main', cwd=candidate), old)
+        self.assertEqual(self.updater.git('rev-parse', 'HEAD', cwd=candidate), new)
+        self.assertEqual(self.git('rev-parse', 'HEAD'), new)
+
     def test_node_discovery_accepts_supported_version(self):
         node = self.base / 'node'
         node.touch()

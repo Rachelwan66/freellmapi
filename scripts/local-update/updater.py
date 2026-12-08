@@ -223,6 +223,14 @@ class Updater:
         atomic_json(self.run_dir / 'manifest.json', {'before_commit': self.old_head, 'repo': str(self.repo),
                     'database': str(self.database), 'launch_agent': self.agent_target, 'started_at': datetime.datetime.now().astimezone().isoformat()})
 
+    def merge_candidate_remote(self, remote):
+        # A local clone initially records origin/main at our local HEAD. Its
+        # real fork may be older. Refresh only this disposable tracking ref;
+        # the candidate's main branch is retained and updated by merge below.
+        self.git('fetch', '--no-tags', remote,
+                 f'+refs/heads/main:refs/remotes/{remote}/main', cwd=self.candidate)
+        self.git('merge', '--no-edit', f'{remote}/main', cwd=self.candidate)
+
     def prepare_candidate(self):
         self.say('② 在獨立副本合併 GitHub 與原專案更新…')
         self.candidate = self.run_dir / 'candidate'
@@ -232,8 +240,7 @@ class Updater:
         self.git('remote', 'set-url', 'origin', self.origin, cwd=self.candidate)
         self.git('remote', 'add', 'upstream', 'https://github.com/tashfeenahmed/freellmapi.git', cwd=self.candidate)
         for remote in ['origin', 'upstream']:
-            self.git('fetch', '--no-tags', remote, f'main:refs/remotes/{remote}/main', cwd=self.candidate)
-            self.git('merge', '--no-edit', f'{remote}/main', cwd=self.candidate)
+            self.merge_candidate_remote(remote)
         self.git('merge-base', '--is-ancestor', FEATURE_COMMIT, 'HEAD', cwd=self.candidate)
         self.git('ls-files', '--error-unmatch', 'scripts/local-update/updater.py',
                  'scripts/local-update/verify.mjs', 'FreeLLMAPI-一鍵更新.command', cwd=self.candidate)
