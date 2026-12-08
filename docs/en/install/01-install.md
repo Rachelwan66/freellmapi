@@ -178,6 +178,18 @@ quota changes, catalog disables and model removal still sync normally. The
 setting defaults to off; set it to `0` to resume catalog-managed priorities.
 This setting does not change chat profile routing strategies.
 
+### One-click local update on macOS
+
+This fork includes a local updater. Double-click `FreeLLMAPI-一鍵更新.command`
+in the repository root, or run `python3 -B scripts/local-update/updater.py`.
+It locates the checkout and a supported Node installation, backs up local data,
+merges fork/upstream commits in an isolated candidate, builds and tests it,
+then activates and verifies ordering plus a live `auto` request. Failed
+post-activation verification attempts to restore the prior version. Local
+backups and credentials are never uploaded. See the
+[local updater guide](../../../scripts/local-update/README.md) for prerequisites,
+rollback behavior and tests.
+
 ### Updating a fork while retaining local changes
 
 Commit local changes to your fork before updating. With `origin` pointing to

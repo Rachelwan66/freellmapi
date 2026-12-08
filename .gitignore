@@ -28,3 +28,6 @@ monetization/
 
 # Personal Claude Code settings (see CONTRIBUTING.md)
 .claude/settings.local.json
+
+# Local updater Python bytecode
+__pycache__/
