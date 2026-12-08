@@ -204,6 +204,110 @@ class UpdateSafety(unittest.TestCase):
         self.assertEqual(self.updater.git('rev-parse', 'HEAD', cwd=candidate), new)
         self.assertEqual(self.git('rev-parse', 'HEAD'), new)
 
+    def setup_fork(self):
+        old = self.init_git()
+        fork = self.base / 'fork.git'
+        subprocess.check_call(['git', 'init', '--bare', '-b', 'main', str(fork)],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.git('push', str(fork), f'{old}:refs/heads/main')
+        self.git('remote', 'add', 'origin', str(fork))
+        self.updater.origin = str(fork)
+        return fork
+
+    def test_fork_upstream_and_local_edits_are_merged_without_losing_any(self):
+        old = self.init_git()
+        local = self.git('rev-parse', 'HEAD')
+        tips = []
+        remotes = {}
+        for name in ['origin', 'upstream']:
+            bare, clone = self.base / f'{name}.git', self.base / f'{name}-writer'
+            subprocess.check_call(['git', 'init', '--bare', '-b', 'main', str(bare)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.git('push', str(bare), f'{old}:refs/heads/main')
+            subprocess.check_call(['git', 'clone', str(bare), str(clone)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            for setting, value in [('user.name', 'Test'), ('user.email', 'test@example.invalid')]:
+                subprocess.check_call(['git', '-C', str(clone), 'config', setting, value])
+            (clone / name).write_text(name)
+            for args in [('add', '.'), ('commit', '-m', name), ('push', 'origin', 'main')]:
+                subprocess.check_call(['git', '-C', str(clone), *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            tips.append(subprocess.check_output(['git', '-C', str(clone), 'rev-parse', 'HEAD'], text=True).strip())
+            remotes[name] = bare
+        candidate = self.base / 'candidate'
+        subprocess.check_call(['git', 'clone', '--no-hardlinks', str(self.repo), str(candidate)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.updater.candidate = candidate
+        self.updater.git('config', 'user.name', 'Test', cwd=candidate)
+        self.updater.git('config', 'user.email', 'test@example.invalid', cwd=candidate)
+        self.updater.git('remote', 'set-url', 'origin', str(remotes['origin']), cwd=candidate)
+        self.updater.git('remote', 'add', 'upstream', str(remotes['upstream']), cwd=candidate)
+        for remote in ['origin', 'upstream']:
+            self.updater.merge_candidate_remote(remote)
+        for tip in [local, *tips]:
+            self.updater.git('merge-base', '--is-ancestor', tip, 'HEAD', cwd=candidate)
+        self.assertEqual((candidate / 'file').read_text(), 'new')
+        self.assertEqual((candidate / 'origin').read_text(), 'origin')
+        self.assertEqual((candidate / 'upstream').read_text(), 'upstream')
+        self.assertEqual(self.git('rev-parse', 'HEAD'), local)
+
+    def test_validated_local_commit_is_pushed_and_read_back(self):
+        fork = self.setup_fork()
+        self.updater.validated = True
+        self.updater.candidate_head = self.git('rev-parse', 'HEAD')
+        self.updater.helper_call = Mock()
+        result = self.updater.publish()
+        remote = subprocess.check_output(['git', '--git-dir', str(fork), 'rev-parse', 'main'], text=True).strip()
+        self.assertEqual(result['commit'], remote)
+        self.assertEqual(remote, self.updater.candidate_head)
+        self.assertEqual(result['status'], 'synced')
+
+    def test_changed_push_destination_is_rejected(self):
+        self.setup_fork()
+        self.git('remote', 'set-url', '--push', 'origin', str(self.base / 'wrong.git'))
+        self.updater.validated = True
+        self.updater.candidate_head = self.git('rev-parse', 'HEAD')
+        self.updater.helper_call = Mock()
+        with self.assertRaisesRegex(RuntimeError, '目的地'):
+            self.updater.publish()
+        self.updater.helper_call.assert_not_called()
+
+    def test_no_push_before_validation(self):
+        self.updater.git = Mock()
+        with self.assertRaisesRegex(RuntimeError, '尚未完成'):
+            self.updater.publish()
+        self.updater.git.assert_not_called()
+
+    def test_concurrent_remote_commit_is_never_force_overwritten(self):
+        fork = self.setup_fork()
+        other = self.base / 'other'
+        subprocess.check_call(['git', 'clone', str(fork), str(other)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for name, value in [('user.name', 'Test'), ('user.email', 'test@example.invalid')]:
+            subprocess.check_call(['git', '-C', str(other), 'config', name, value])
+        (other / 'remote-file').write_text('remote change')
+        for args in [('add', '.'), ('commit', '-m', 'remote'), ('push', 'origin', 'main')]:
+            subprocess.check_call(['git', '-C', str(other), *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        tip = subprocess.check_output(['git', '--git-dir', str(fork), 'rev-parse', 'main'], text=True).strip()
+        self.updater.validated = True
+        self.updater.candidate_head = self.git('rev-parse', 'HEAD')
+        self.updater.helper_call = Mock()
+        with self.assertRaises(RuntimeError):
+            self.updater.publish()
+        self.assertEqual(subprocess.check_output(['git', '--git-dir', str(fork), 'rev-parse', 'main'], text=True).strip(), tip)
+        self.assertEqual(self.git('rev-parse', 'HEAD'), self.updater.candidate_head)
+
+    def test_failed_push_keeps_validated_service_and_pending_result(self):
+        u = self.updater
+        for name in ['acquire', 'preflight', 'backup', 'prepare_candidate', 'activate']:
+            setattr(u, name, Mock())
+        u.candidate_head = 'tested-commit'
+        u.publish = Mock(side_effect=RuntimeError('network unavailable'))
+        u.rollback = Mock()
+        u.stopped = True
+        (self.run / 'live-verification.json').write_text('{"ok":true}')
+        with patch.object(module, 'Updater', return_value=u), patch.object(module, 'find_node', return_value=u.node), patch.object(module.sys, 'argv', ['updater']):
+            self.assertEqual(module.main(), 1)
+        result = module.json.loads((self.run / 'result.json').read_text())
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['sync']['status'], 'pending')
+        u.rollback.assert_not_called()
+
     def test_node_discovery_accepts_supported_version(self):
         node = self.base / 'node'
         node.touch()

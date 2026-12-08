@@ -74,6 +74,7 @@ class Updater:
         self.env = dict(os.environ, PATH=str(self.node.parent) + os.pathsep + os.environ.get('PATH', ''))
         self.activated = False
         self.stopped = False
+        self.validated = False
         self.old_assets = []
         self.new_assets = []
         self.new_pid = None
@@ -126,6 +127,7 @@ class Updater:
         saved_helper = self.run_dir / 'verify.mjs'
         shutil.copy2(self.helper, saved_helper)
         self.helper = saved_helper
+        shutil.copy2(Path(__file__).with_name('git-safety.mjs'), self.run_dir / 'git-safety.mjs')
 
     def check_clean(self):
         if self.git('status', '--porcelain'):
@@ -249,11 +251,13 @@ class Updater:
         self.command([self.npm, 'ci', '--no-audit', '--no-fund'], cwd=self.candidate)
         self.command([self.npm, 'run', 'build'], cwd=self.candidate)
         self.command([sys.executable, '-B', 'scripts/local-update/updater_test.py'], cwd=self.candidate)
+        self.command([self.node, '--test', 'scripts/local-update/git-safety.test.mjs'], cwd=self.candidate)
         self.command([self.npm, 'run', 'test', '-w', 'server', '--', *TESTS], cwd=self.candidate)
         test_db = self.run_dir / 'candidate-test.sqlite'
         shutil.copy2(self.run_dir / 'before.sqlite', test_db)
         self.helper_call(self.candidate, test_db, 'replay', self.run_dir / 'candidate-verification.json', self.baseline)
         self.git('diff', '--exit-code', cwd=self.candidate)
+        self.helper_call(self.candidate, self.database, 'audit', self.run_dir / 'candidate-git-audit.json')
 
     def stop(self):
         if self.agent_loaded():
@@ -369,20 +373,51 @@ class Updater:
         self.start()
         self.say('已回復舊版；失敗版本的資料庫也保留在備份資料夾。')
 
+    def publish(self):
+        if not self.validated:
+            raise RuntimeError('尚未完成本機驗收，不可推送')
+        self.say('⑥ 驗收通過，檢查 Git 內容並同步到你的 GitHub 副本…')
+        self.check_clean()
+        if (self.git('remote', 'get-url', 'origin') != self.origin
+                or self.git('remote', 'get-url', '--push', 'origin') != self.origin):
+            raise RuntimeError('origin 推送目的地已變動，未推送')
+        if self.git('rev-parse', 'HEAD') != self.candidate_head:
+            raise RuntimeError('驗收後本機版本已變動，未推送')
+        self.helper_call(self.repo, self.database, 'audit', self.run_dir / 'publish-git-audit.json')
+        # Normal fast-forward push only. Concurrent remote edits are rejected;
+        # the next run must merge and validate them before any new push.
+        self.git('push', '--porcelain', 'origin', 'HEAD:refs/heads/main')
+        remote = self.git('ls-remote', 'origin', 'refs/heads/main').split()[0]
+        if remote != self.candidate_head:
+            raise RuntimeError('GitHub 遠端已變動，請重新同步驗收')
+        self.git('fetch', '--no-tags', 'origin', '+refs/heads/main:refs/remotes/origin/main')
+        if self.git('rev-parse', 'origin/main') != self.candidate_head:
+            raise RuntimeError('推送後遠端又有新提交，請重新同步驗收')
+        return {'status': 'synced', 'commit': remote, 'remote': 'origin/main'}
+
     def execute(self):
         self.acquire()
         self.preflight()
         self.backup()
         self.prepare_candidate()
         self.activate()
+        self.validated = True
         result = {'ok': True, 'before_commit': self.old_head, 'after_commit': self.candidate_head,
                   'backup_dir': str(self.run_dir), 'completed_at': datetime.datetime.now().astimezone().isoformat(),
                   'verification': json.loads((self.run_dir / 'live-verification.json').read_text()),
-                  'launch_agent': self.agent_target, 'service_log_paths': self.agent_logs}
+                  'launch_agent': self.agent_target, 'service_log_paths': self.agent_logs,
+                  'sync': {'status': 'pending'}}
         atomic_json(self.run_dir / 'result.json', result)
-        # Retain rollback assets and source archive; remove only the disposable candidate.
+        try:
+            result['sync'] = self.publish()
+        except Exception as error:
+            result['sync'] = {'status': 'pending', 'error': str(error)}
+            atomic_json(self.run_dir / 'result.json', result)
+            raise RuntimeError('本機驗收通過；GitHub 待同步，已保留本機版本。請查看紀錄後重新執行') from error
+        atomic_json(self.run_dir / 'result.json', result)
+        # Keep rollback assets; only the disposable candidate is removed.
         shutil.rmtree(self.candidate)
-        self.say(f'更新與驗收完成。\n備份與紀錄：{self.run_dir}\nGitHub 副本未自動推送。')
+        self.say(f'本機更新、驗收與 GitHub 雙向同步完成。\n備份與紀錄：{self.run_dir}')
 
     def close(self):
         if self.log:
@@ -438,14 +473,15 @@ def main():
         return 0
     except (Exception, KeyboardInterrupt) as error:
         updater.say(f'更新停止：{error}')
-        if updater.stopped:
+        if updater.stopped and not updater.validated:
             try:
                 updater.rollback()
             except Exception as rollback_error:
                 updater.say(f'自動回復未完成：{rollback_error}。請保留備份並人工處理。')
-        if updater.run_dir:
+        if updater.run_dir and not updater.validated:
             atomic_json(updater.run_dir / 'result.json', {'ok': False, 'error': str(error),
                         'backup_dir': str(updater.run_dir), 'activation_started': updater.activated})
+        if updater.run_dir:
             updater.say(f'備份與詳細紀錄：{updater.run_dir}')
         return 1
     finally:

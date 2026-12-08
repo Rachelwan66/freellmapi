@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
+import { auditGit } from './git-safety.mjs';
 import { pathToFileURL } from 'node:url';
 const args = Object.fromEntries(process.argv.slice(2).reduce((out, value, i, all) => {
   if (value.startsWith('--')) out.push([value.slice(2), all[i + 1]]); return out;
@@ -10,7 +11,7 @@ const mod = name => import(pathToFileURL(`${args.repo}/server/dist/${name}.js`).
 await mod('env');
 (await mod('lib/log-redaction')).installLogRedaction();
 const dbModule = await mod('db/index');
-const db = args.mode === 'snapshot' ? dbModule.connectDb(args.db) : dbModule.initDb(args.db);
+const db = ['snapshot', 'audit'].includes(args.mode) ? dbModule.connectDb(args.db) : dbModule.initDb(args.db);
 function snapshot() {
   const result = {};
   for (const table of ['media_models', 'embedding_models']) {
@@ -47,7 +48,17 @@ function verify(before, after) {
   return counts;
 }
 let report;
-if (args.mode === 'snapshot') {
+if (args.mode === 'audit') {
+  const { initEncryptionKey, decrypt } = await mod('lib/crypto');
+  initEncryptionKey(db);
+  const secrets = Object.entries(process.env).filter(([key]) => /KEY|TOKEN|SECRET|PASSWORD/i.test(key)).map(([, value]) => value);
+  secrets.push(dbModule.getUnifiedApiKey());
+  for (const row of db.prepare('SELECT encrypted_key,iv,auth_tag,proxy_encrypted,proxy_iv,proxy_auth_tag FROM api_keys').all()) {
+    if (row.encrypted_key) secrets.push(decrypt(row.encrypted_key, row.iv, row.auth_tag));
+    if (row.proxy_encrypted) secrets.push(decrypt(row.proxy_encrypted, row.proxy_iv, row.proxy_auth_tag));
+  }
+  report = auditGit(args.repo, secrets);
+} else if (args.mode === 'snapshot') {
   report = snapshot();
 } else {
   const baseline = JSON.parse(fs.readFileSync(args.baseline, 'utf8'));
@@ -78,5 +89,5 @@ if (args.mode === 'snapshot') {
   }
 }
 fs.writeFileSync(args.report, JSON.stringify(report, null, 2), { mode: 0o600 });
-console.log(args.mode === 'snapshot' ? '已保存排序基準' : '排序、資料庫及指定驗收通過');
+console.log(args.mode === 'snapshot' ? '已保存排序基準' : args.mode === 'audit' ? 'Git 上傳內容檢查通過' : '排序、資料庫及指定驗收通過');
 db.close();

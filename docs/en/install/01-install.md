@@ -184,7 +184,11 @@ This fork includes a local updater. Double-click `FreeLLMAPI-一鍵更新.comman
 in the repository root, or run `python3 -B scripts/local-update/updater.py`.
 It locates the checkout and a supported Node installation, backs up local data,
 merges fork/upstream commits in an isolated candidate, builds and tests it,
-then activates and verifies ordering plus a live `auto` request. Failed
+then activates and verifies ordering plus a live `auto` request. After all
+checks and Git secret auditing pass, it pushes normally to the fork and reads
+back its main commit. A push failure keeps the verified local service and
+records pending synchronization; concurrent remote edits must be merged and
+validated on the next run. Failed
 post-activation verification attempts to restore the prior version. Local
 backups and credentials are never uploaded. See the
 [local updater guide](../../../scripts/local-update/README.md) for prerequisites,
