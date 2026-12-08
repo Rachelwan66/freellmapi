@@ -294,7 +294,7 @@ class UpdateSafety(unittest.TestCase):
 
     def test_failed_push_keeps_validated_service_and_pending_result(self):
         u = self.updater
-        for name in ['acquire', 'preflight', 'backup', 'prepare_candidate', 'activate']:
+        for name in ['acquire', 'preflight', 'backup', 'auto_commit', 'prepare_candidate', 'activate']:
             setattr(u, name, Mock())
         u.candidate_head = 'tested-commit'
         u.publish = Mock(side_effect=RuntimeError('network unavailable'))
@@ -307,6 +307,45 @@ class UpdateSafety(unittest.TestCase):
         self.assertTrue(result['ok'])
         self.assertEqual(result['sync']['status'], 'pending')
         u.rollback.assert_not_called()
+
+    def prepare_local_changes(self):
+        self.init_git()
+        self.updater.old_head = self.git('rev-parse', 'HEAD')
+        (self.repo / 'file').write_text('uncommitted edit')
+        (self.repo / 'new-code').write_text('new source')
+        self.updater.helper_call = Mock()
+
+    def test_auto_commit_saves_modified_and_new_source_after_audit(self):
+        self.prepare_local_changes()
+        previous = self.updater.old_head
+        self.updater.auto_commit()
+        self.assertNotEqual(self.updater.auto_commit_id, previous)
+        self.assertEqual(self.git('show', 'HEAD:file'), 'uncommitted edit')
+        self.assertEqual(self.git('show', 'HEAD:new-code'), 'new source')
+        self.assertEqual(self.git('status', '--porcelain'), '')
+        self.updater.helper_call.assert_called_once()
+        self.assertTrue((self.run / 'uncommitted-source.tar').exists())
+
+    def test_failed_privacy_check_leaves_head_index_and_files_unchanged(self):
+        self.prepare_local_changes()
+        previous = self.updater.old_head
+        index = self.repo / '.git/index'
+        before = index.read_bytes()
+        self.updater.helper_call = Mock(side_effect=RuntimeError('sensitive content'))
+        with self.assertRaises(RuntimeError):
+            self.updater.auto_commit()
+        self.assertEqual(self.git('rev-parse', 'HEAD'), previous)
+        self.assertEqual(index.read_bytes(), before)
+        self.assertEqual((self.repo / 'file').read_text(), 'uncommitted edit')
+
+    def test_concurrent_working_file_edit_prevents_auto_commit(self):
+        self.prepare_local_changes()
+        previous = self.updater.old_head
+        self.updater.helper_call = Mock(side_effect=lambda *a, **kw: (self.repo / 'file').write_text('edited during audit'))
+        with self.assertRaisesRegex(RuntimeError, '又有修改'):
+            self.updater.auto_commit()
+        self.assertEqual(self.git('rev-parse', 'HEAD'), previous)
+        self.assertEqual((self.repo / 'file').read_text(), 'edited during audit')
 
     def test_node_discovery_accepts_supported_version(self):
         node = self.base / 'node'

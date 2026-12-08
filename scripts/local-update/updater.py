@@ -87,8 +87,8 @@ class Updater:
     def say(self, text):
         print(text, flush=True)
 
-    def command(self, args, cwd=None, capture=False):
-        p = subprocess.run([str(a) for a in args], cwd=cwd or self.repo, env=self.env,
+    def command(self, args, cwd=None, capture=False, env=None):
+        p = subprocess.run([str(a) for a in args], cwd=cwd or self.repo, env=env or self.env,
                            stdout=subprocess.PIPE if capture else self.log,
                            stderr=subprocess.PIPE if capture else subprocess.STDOUT, text=True)
         if p.returncode:
@@ -99,8 +99,8 @@ class Updater:
             raise RuntimeError(f'指令失敗：{Path(str(args[0])).name}（代碼 {p.returncode}）')
         return p.stdout.strip() if capture else ''
 
-    def git(self, *args, cwd=None):
-        return self.command(['git', *args], cwd=cwd, capture=True)
+    def git(self, *args, cwd=None, env=None):
+        return self.command(['git', *args], cwd=cwd, capture=True, **({'env': env} if env else {}))
 
     def acquire(self):
         self.state.mkdir(mode=0o700, exist_ok=True)
@@ -131,7 +131,7 @@ class Updater:
 
     def check_clean(self):
         if self.git('status', '--porcelain'):
-            raise RuntimeError('專案有未提交的修改或新檔案；請先提交，再執行更新')
+            raise RuntimeError('檢查期間又有未提交的修改或新檔案，請重新執行更新')
         if self.git('branch', '--show-current') != 'main':
             raise RuntimeError('目前不是 main 分支，停止更新')
 
@@ -141,7 +141,10 @@ class Updater:
         major = int(self.command([self.node, '-p', 'process.versions.node.split(".")[0]'], capture=True))
         if not 22 <= major < 25:
             raise RuntimeError('本更新器需要已安裝的 Node 22～24')
-        self.check_clean()
+        if self.git('branch', '--show-current') != 'main':
+            raise RuntimeError('目前不是 main 分支，停止更新')
+        if self.git('ls-files', '--unmerged'):
+            raise RuntimeError('尚有合併衝突，停止更新')
         upstream = self.git('remote', 'get-url', 'upstream').removesuffix('.git').rstrip('/')
         if upstream != 'https://github.com/tashfeenahmed/freellmapi':
             raise RuntimeError('upstream 並非指定原專案，停止更新')
@@ -202,12 +205,12 @@ class Updater:
             raise RuntimeError('服務埠由其他程式使用，停止更新')
         return pid
 
-    def helper_call(self, repo, db, mode, report, baseline=None):
+    def helper_call(self, repo, db, mode, report, baseline=None, env=None):
         args = [self.node, self.helper, '--repo', repo, '--db', db, '--env', self.env_file,
                 '--mode', mode, '--port', str(self.port), '--report', report]
         if baseline:
             args += ['--baseline', baseline]
-        self.command(args, cwd=repo)
+        self.command(args, cwd=repo, **({'env': env} if env else {}))
 
     def backup(self):
         self.say('① 備份資料庫、設定與目前程式版本…')
@@ -224,6 +227,43 @@ class Updater:
         self.helper_call(self.repo, self.database, 'snapshot', self.baseline)
         atomic_json(self.run_dir / 'manifest.json', {'before_commit': self.old_head, 'repo': str(self.repo),
                     'database': str(self.database), 'launch_agent': self.agent_target, 'started_at': datetime.datetime.now().astimezone().isoformat()})
+
+    def auto_commit(self):
+        if not self.git('status', '--porcelain'):
+            self.auto_commit_id = None
+            return
+        self.say('① 檢查未提交修改，通過後自動提交…')
+        index = Path(self.git('rev-parse', '--git-path', 'index'))
+        if not index.is_absolute():
+            index = self.repo / index
+        initial_index = index.read_bytes() if index.exists() else None
+        private_index = self.run_dir / 'commit-index'
+        if initial_index is not None:
+            private_index.write_bytes(initial_index)
+            private_index.chmod(0o600)
+        env = dict(self.env, GIT_INDEX_FILE=str(private_index))
+        if initial_index is None:
+            self.git('read-tree', 'HEAD', env=env)
+        self.git('add', '-A', env=env)
+        tree = self.git('write-tree', env=env)
+        self.git('archive', '--format=tar', f'--output={self.run_dir / "uncommitted-source.tar"}', tree)
+        self.helper_call(self.repo, self.database, 'audit-index',
+                         self.run_dir / 'auto-commit-audit.json', env=env)
+        if self.git('diff', '--name-only', env=env):
+            raise RuntimeError('檢查期間檔案又有修改，未提交，請重新執行')
+        if (index.read_bytes() if index.exists() else None) != initial_index:
+            raise RuntimeError('檢查期間暫存區已變動，未提交')
+        if self.git('rev-parse', 'HEAD') != self.old_head:
+            raise RuntimeError('檢查期間 Git 版本已變動，未提交')
+        if initial_index is not None:
+            (self.run_dir / 'index-before').write_bytes(initial_index)
+            (self.run_dir / 'index-before').chmod(0o600)
+        self.git('commit', '-m', 'chore: save verified local changes before update', env=env)
+        self.auto_commit_id = self.git('rev-parse', 'HEAD')
+        self.git('reset', '--mixed', 'HEAD')
+        self.old_head = self.auto_commit_id
+        self.check_clean()
+        atomic_json(self.run_dir / 'auto-commit.json', {'commit': self.auto_commit_id, 'tree': tree})
 
     def merge_candidate_remote(self, remote):
         # A local clone initially records origin/main at our local HEAD. Its
@@ -399,10 +439,11 @@ class Updater:
         self.acquire()
         self.preflight()
         self.backup()
+        self.auto_commit()
         self.prepare_candidate()
         self.activate()
         self.validated = True
-        result = {'ok': True, 'before_commit': self.old_head, 'after_commit': self.candidate_head,
+        result = {'ok': True, 'auto_commit': getattr(self, 'auto_commit_id', None), 'before_commit': self.old_head, 'after_commit': self.candidate_head,
                   'backup_dir': str(self.run_dir), 'completed_at': datetime.datetime.now().astimezone().isoformat(),
                   'verification': json.loads((self.run_dir / 'live-verification.json').read_text()),
                   'launch_agent': self.agent_target, 'service_log_paths': self.agent_logs,

@@ -183,6 +183,8 @@ This setting does not change chat profile routing strategies.
 This fork includes a local updater. Double-click `FreeLLMAPI-一鍵更新.command`
 in the repository root, or run `python3 -B scripts/local-update/updater.py`.
 It locates the checkout and a supported Node installation, backs up local data,
+scans uncommitted changes in a private index and commits them only if the
+privacy check passes,
 merges fork/upstream commits in an isolated candidate, builds and tests it,
 then activates and verifies ordering plus a live `auto` request. After all
 checks and Git secret auditing pass, it pushes normally to the fork and reads
